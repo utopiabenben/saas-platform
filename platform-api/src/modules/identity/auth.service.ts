@@ -9,7 +9,13 @@ import * as bcrypt from 'bcrypt';
 import { createHash, randomBytes } from 'node:crypto';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
-import { LoginDto, RefreshDto, RegisterDto, SwitchTenantDto } from './auth.dto';
+import {
+  LoginDto,
+  RefreshDto,
+  RegisterDto,
+  SwitchTenantDto,
+  WechatLoginDto,
+} from './auth.dto';
 
 @Injectable()
 export class AuthService {
@@ -146,6 +152,156 @@ export class AuthService {
         : null,
       ...tokens,
     };
+  }
+
+  /**
+   * WeChat MP login:
+   * - Production: code2session with WECHAT_MP_APPID + WECHAT_MP_SECRET
+   * - Dev fallback: WECHAT_MP_DEV_OPENID=true treats code as openid suffix
+   */
+  async loginWithWechat(dto: WechatLoginDto, ip?: string) {
+    if (!dto.code?.trim()) {
+      throw new BadRequestException('code required');
+    }
+
+    const openid = await this.resolveWechatOpenId(dto.code.trim());
+    const provider = 'wechat_mp';
+    let identity = await this.prisma.accountIdentity.findUnique({
+      where: { provider_identifier: { provider, identifier: openid } },
+      include: { account: true },
+    });
+
+    if (!identity) {
+      const account = await this.prisma.account.create({
+        data: {
+          displayName: dto.displayName || `微信用户${openid.slice(-4)}`,
+          identities: {
+            create: {
+              provider,
+              identifier: openid,
+              verifiedAt: new Date(),
+            },
+          },
+        },
+      });
+      identity = await this.prisma.accountIdentity.findUniqueOrThrow({
+        where: { provider_identifier: { provider, identifier: openid } },
+        include: { account: true },
+      });
+      void account;
+    }
+
+    if (identity.account.status !== 'active') {
+      throw new UnauthorizedException('account disabled');
+    }
+
+    const tenantSlug =
+      dto.tenantSlug || this.config.get<string>('DEFAULT_TENANT_SLUG', 'demo-a');
+    const tenant = await this.prisma.tenant.findUnique({
+      where: { slug: tenantSlug },
+    });
+    if (!tenant) throw new BadRequestException('tenant not found');
+
+    let membership = await this.prisma.membership.findUnique({
+      where: {
+        tenantId_accountId: {
+          tenantId: tenant.id,
+          accountId: identity.accountId,
+        },
+      },
+      include: { roles: { include: { role: true } } },
+    });
+
+    if (!membership) {
+      const memberRole = await this.prisma.role.findFirst({
+        where: {
+          OR: [
+            { tenantId: tenant.id, code: 'member' },
+            { tenantId: null, code: 'member' },
+          ],
+        },
+      });
+      membership = await this.prisma.membership.create({
+        data: {
+          tenantId: tenant.id,
+          accountId: identity.accountId,
+          status: 'active',
+          roles: memberRole
+            ? { create: [{ roleId: memberRole.id }] }
+            : undefined,
+        },
+        include: { roles: { include: { role: true } } },
+      });
+    }
+
+    const roleCodes = membership.roles.map((r) => r.role.code);
+    const tokens = await this.issueTokens(
+      identity.accountId,
+      {
+        tenantId: membership.tenantId,
+        membershipId: membership.id,
+        roleCodes,
+        tenantSlug,
+      },
+      ip,
+    );
+
+    await this.audit.log({
+      tenantId: membership.tenantId,
+      actorAccountId: identity.accountId,
+      action: 'auth.wechat_login',
+      resource: `account:${identity.accountId}`,
+      ip,
+    });
+
+    return {
+      account: {
+        id: identity.accountId,
+        displayName: identity.account.displayName,
+      },
+      membership: {
+        id: membership.id,
+        tenantId: membership.tenantId,
+        roleCodes,
+      },
+      ...tokens,
+    };
+  }
+
+  private async resolveWechatOpenId(code: string): Promise<string> {
+    const appId = this.config.get<string>('WECHAT_MP_APPID', '');
+    const secret = this.config.get<string>('WECHAT_MP_SECRET', '');
+    const allowDev = this.config.get<string>('WECHAT_MP_DEV_OPENID') === 'true';
+
+    if (appId && secret) {
+      const url =
+        `https://api.weixin.qq.com/sns/jscode2session` +
+        `?appid=${encodeURIComponent(appId)}` +
+        `&secret=${encodeURIComponent(secret)}` +
+        `&js_code=${encodeURIComponent(code)}` +
+        `&grant_type=authorization_code`;
+      const res = await fetch(url);
+      const body = (await res.json()) as {
+        openid?: string;
+        errcode?: number;
+        errmsg?: string;
+      };
+      if (!body.openid) {
+        throw new UnauthorizedException(
+          `wechat code2session failed: ${body.errmsg || body.errcode}`,
+        );
+      }
+      return body.openid;
+    }
+
+    if (allowDev) {
+      // Deterministic fake openid for local/dev without WeChat credentials
+      return `dev_${createHash('sha256').update(code).digest('hex').slice(0, 28)}`;
+    }
+
+    throw new BadRequestException(
+      'WECHAT_MP_APPID/SECRET not configured (or set WECHAT_MP_DEV_OPENID=true for local)',
+    );
   }
 
   async refresh(dto: RefreshDto) {

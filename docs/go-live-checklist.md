@@ -37,6 +37,10 @@ npm run dev
 - [ ] `POST /internal/events` 无签名或错误签名被拒（生产）
 - [ ] Postgres / Redis 有备份与监控
 - [ ] 真实支付：配 `WECHAT_MCH_ID` + `WECHAT_WEBHOOK_SECRET`，`PAYMENT_PROVIDER=wechat`
+- [ ] 小程序：`WECHAT_MP_APPID` / `WECHAT_MP_SECRET`，关闭 `WECHAT_MP_DEV_OPENID`
+- [ ] 小程序合法域名：中台 API、BFF、歌曲工厂（`VITE_SONG_BASE_URL`）
+- [ ] 歌曲：`song-factory` 已导入 songs-01-30，`GET /api/songs` ≥ 30
+- [ ] 微信开发者工具导入 `ai-smart-english-mp/dist/build/mp-weixin` 冒烟通过
 
 ## 关键别说明
 

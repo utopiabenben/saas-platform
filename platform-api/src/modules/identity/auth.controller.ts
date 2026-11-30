@@ -5,6 +5,7 @@ import {
   RefreshDto,
   RegisterDto,
   SwitchTenantDto,
+  WechatLoginDto,
 } from './auth.dto';
 import { JwtAuthGuard } from './jwt-auth.guard';
 
@@ -20,6 +21,12 @@ export class AuthController {
   @Post('auth/login')
   login(@Body() dto: LoginDto, @Req() req: { ip?: string }) {
     return this.auth.login(dto, req.ip);
+  }
+
+  /** Mini-program: wx.login code → JWT (requires WECHAT_MP_APPID/SECRET). */
+  @Post('auth/wechat')
+  wechat(@Body() dto: WechatLoginDto, @Req() req: { ip?: string }) {
+    return this.auth.loginWithWechat(dto, req.ip);
   }
 
   @Post('auth/refresh')

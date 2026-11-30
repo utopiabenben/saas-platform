@@ -44,3 +44,17 @@ export class SwitchTenantDto {
   @IsString()
   tenantSlug!: string;
 }
+
+/** WeChat mini-program js_code exchange */
+export class WechatLoginDto {
+  @IsString()
+  code!: string;
+
+  @IsOptional()
+  @IsString()
+  tenantSlug?: string;
+
+  @IsOptional()
+  @IsString()
+  displayName?: string;
+}
