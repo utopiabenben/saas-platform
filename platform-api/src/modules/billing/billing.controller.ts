@@ -2,8 +2,10 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   Param,
   Post,
+  Query,
   Req,
   UnauthorizedException,
   UseGuards,
@@ -20,6 +22,7 @@ export class BillingController {
     return this.billing.listPlans(id);
   }
 
+  /** Instant sandbox subscribe (demo). Prefer POST billing/checkout in real flows. */
   @UseGuards(JwtAuthGuard)
   @Post('subscriptions')
   subscribe(
@@ -34,6 +37,53 @@ export class BillingController {
       tenantAppId: body.tenantAppId,
       planId: body.planId,
     });
+  }
+
+  /** Create payment intent via provider; returns checkoutUrl for redirect. */
+  @UseGuards(JwtAuthGuard)
+  @Post('billing/checkout')
+  checkout(
+    @Req() req: { user: { tenantId?: string } },
+    @Body() body: { tenantAppId: string; planId: string },
+  ) {
+    if (!req.user.tenantId) {
+      throw new UnauthorizedException('tenant context required');
+    }
+    return this.billing.createCheckout({
+      tenantId: req.user.tenantId,
+      tenantAppId: body.tenantAppId,
+      planId: body.planId,
+    });
+  }
+
+  /** Sandbox: GET complete simulates provider callback. */
+  @Get('billing/webhooks/sandbox/complete')
+  sandboxComplete(
+    @Query('providerRef') providerRef?: string,
+    @Query('paymentId') paymentId?: string,
+  ) {
+    return this.billing.handleProviderWebhook(
+      'sandbox',
+      {},
+      JSON.stringify({ providerRef, paymentId }),
+      { providerRef, paymentId },
+    );
+  }
+
+  /** Generic provider webhook (WeChat stub / sandbox POST). */
+  @Post('billing/webhooks/:provider')
+  async providerWebhook(
+    @Param('provider') provider: string,
+    @Headers() headers: Record<string, string>,
+    @Req() req: { body?: unknown; rawBody?: Buffer | string },
+  ) {
+    const raw =
+      typeof req.rawBody === 'string'
+        ? req.rawBody
+        : Buffer.isBuffer(req.rawBody)
+          ? req.rawBody.toString('utf8')
+          : JSON.stringify(req.body ?? {});
+    return this.billing.handleProviderWebhook(provider, headers, raw);
   }
 
   @UseGuards(JwtAuthGuard)

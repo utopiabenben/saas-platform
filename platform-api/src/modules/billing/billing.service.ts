@@ -6,12 +6,14 @@ import {
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { OutboxService } from '../../common/outbox/outbox.service';
+import { PaymentProviderFactory } from './payment.provider';
 
 @Injectable()
 export class BillingService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly outbox: OutboxService,
+    private readonly payments: PaymentProviderFactory,
   ) {}
 
   listPlans(applicationId: string) {
@@ -22,7 +24,11 @@ export class BillingService {
     });
   }
 
-  async createSubscription(input: {
+  /**
+   * Create pending order + payment intent via pluggable provider.
+   * Caller redirects user to checkoutUrl (sandbox auto-completes via webhook).
+   */
+  async createCheckout(input: {
     tenantId: string;
     tenantAppId: string;
     planId: string;
@@ -37,20 +43,11 @@ export class BillingService {
       where: { id: input.tenantAppId, tenantId: input.tenantId },
     });
     if (!tenantApp) throw new NotFoundException('tenant app not found');
-
-    const now = new Date();
-    const periodEnd = new Date(now);
-    if (plan.billingPeriod === 'yearly') {
-      periodEnd.setFullYear(periodEnd.getFullYear() + 1);
-    } else {
-      periodEnd.setMonth(periodEnd.getMonth() + 1);
+    if (tenantApp.applicationId !== plan.applicationId) {
+      throw new BadRequestException('plan does not belong to this application');
     }
 
-    const trialEndsAt =
-      plan.trialDays > 0
-        ? new Date(now.getTime() + plan.trialDays * 86400_000)
-        : null;
-
+    const provider = this.payments.get();
     const order = await this.prisma.billingOrder.create({
       data: {
         tenantId: input.tenantId,
@@ -58,23 +55,41 @@ export class BillingService {
         status: 'pending',
         amountDue: plan.price,
         currency: plan.currency,
+        meta: {
+          tenantAppId: input.tenantAppId,
+          planId: input.planId,
+        } as Prisma.InputJsonValue,
       },
     });
 
     const payment = await this.prisma.payment.create({
       data: {
         billingOrderId: order.id,
-        provider: 'sandbox',
+        provider: provider.name,
         amount: plan.price,
         currency: plan.currency,
         status: 'pending',
       },
     });
 
-    // Sandbox auto-succeed
-    return this.confirmPayment(input.tenantId, payment.id, {
-      providerRef: `sandbox_${payment.id}`,
+    const intent = await provider.createIntent({
+      paymentId: payment.id,
+      amount: String(plan.price),
+      currency: plan.currency,
+      description: `plan:${plan.planCode}`,
     });
+
+    await this.prisma.payment.update({
+      where: { id: payment.id },
+      data: { providerRef: intent.providerRef },
+    });
+
+    return {
+      order,
+      payment: { ...payment, providerRef: intent.providerRef },
+      checkoutUrl: intent.checkoutUrl,
+      provider: intent.provider,
+    };
   }
 
   async confirmPayment(
@@ -90,12 +105,15 @@ export class BillingService {
       throw new NotFoundException('payment not found');
     }
     if (payment.status === 'succeeded') {
-      return { payment, idempotent: true };
+      return { payment, subscription: null, idempotent: true };
     }
 
     const order = payment.billingOrder;
-    // Find pending subscription creation context from meta or create now
-    // For sandbox checkout we create subscription on first success.
+    const meta = (order.meta || {}) as {
+      tenantAppId?: string;
+      planId?: string;
+    };
+
     const result = await this.prisma.$transaction(async (tx) => {
       const updatedPayment = await tx.payment.update({
         where: { id: paymentId },
@@ -114,13 +132,109 @@ export class BillingService {
       return updatedPayment;
     });
 
-    return { payment: result, idempotent: false };
+    let subscription = null;
+    if (meta.tenantAppId && meta.planId && !order.subscriptionId) {
+      subscription = await this.activateSubscription({
+        tenantId,
+        tenantAppId: meta.tenantAppId,
+        planId: meta.planId,
+        billingOrderId: order.id,
+      });
+    }
+
+    return { payment: result, subscription, idempotent: false };
   }
 
+  /** Provider webhook / sandbox complete → resolve payment and activate. */
+  async handleProviderWebhook(
+    providerName: string,
+    headers: Record<string, string | undefined>,
+    rawBody: string,
+    query?: { providerRef?: string; paymentId?: string },
+  ) {
+    const provider = this.payments.get();
+    if (provider.name !== providerName && providerName !== 'sandbox') {
+      throw new BadRequestException(`unexpected provider ${providerName}`);
+    }
+
+    let providerRef = query?.providerRef;
+    let paymentId = query?.paymentId;
+
+    if (!paymentId) {
+      const verified = provider.verifyWebhook(headers, rawBody || '{}');
+      if (!verified.ok) throw new BadRequestException('invalid webhook signature');
+      providerRef = verified.providerRef ?? providerRef;
+      paymentId = verified.paymentId;
+    }
+
+    if (!paymentId && providerRef) {
+      const found = await this.prisma.payment.findFirst({
+        where: { providerRef },
+      });
+      paymentId = found?.id;
+    }
+    if (!paymentId) throw new NotFoundException('payment not found');
+
+    const payment = await this.prisma.payment.findUnique({
+      where: { id: paymentId },
+      include: { billingOrder: true },
+    });
+    if (!payment) throw new NotFoundException('payment not found');
+
+    return this.confirmPayment(payment.billingOrder.tenantId, paymentId, {
+      providerRef,
+    });
+  }
+
+  /** Demo path: create paid order + activate in one step (sandbox). */
   async subscribeAndPay(input: {
     tenantId: string;
     tenantAppId: string;
     planId: string;
+  }) {
+    const plan = await this.prisma.plan.findUnique({
+      where: { id: input.planId },
+    });
+    if (!plan) throw new NotFoundException('plan not found');
+
+    const order = await this.prisma.billingOrder.create({
+      data: {
+        tenantId: input.tenantId,
+        orderType: 'SAAS_SUBSCRIPTION',
+        status: 'paid',
+        amountDue: plan.price,
+        amountPaid: plan.price,
+        currency: plan.currency,
+        meta: {
+          tenantAppId: input.tenantAppId,
+          planId: input.planId,
+        } as Prisma.InputJsonValue,
+      },
+    });
+    const payment = await this.prisma.payment.create({
+      data: {
+        billingOrderId: order.id,
+        provider: this.payments.get().name,
+        providerRef: `sandbox_${order.id}`,
+        amount: plan.price,
+        currency: plan.currency,
+        status: 'succeeded',
+      },
+    });
+    const subscription = await this.activateSubscription({
+      tenantId: input.tenantId,
+      tenantAppId: input.tenantAppId,
+      planId: input.planId,
+      billingOrderId: order.id,
+    });
+    return { subscription, order, payment };
+  }
+
+  private async activateSubscription(input: {
+    tenantId: string;
+    tenantAppId: string;
+    planId: string;
+    billingOrderId: string;
   }) {
     const plan = await this.prisma.plan.findUnique({
       where: { id: input.planId },
@@ -149,96 +263,73 @@ export class BillingService {
         : null;
     const status = trialEndsAt ? 'trialing' : 'active';
 
-    const { subscription, order, payment } = await this.prisma.$transaction(
-      async (tx) => {
-        const order = await tx.billingOrder.create({
-          data: {
-            tenantId: input.tenantId,
-            orderType: 'SAAS_SUBSCRIPTION',
-            status: 'paid',
-            amountDue: plan.price,
-            amountPaid: plan.price,
-            currency: plan.currency,
-          },
-        });
-        const payment = await tx.payment.create({
-          data: {
-            billingOrderId: order.id,
-            provider: 'sandbox',
-            providerRef: `sandbox_${order.id}`,
-            amount: plan.price,
-            currency: plan.currency,
-            status: 'succeeded',
-          },
-        });
-        const subscription = await tx.subscription.create({
-          data: {
-            tenantId: input.tenantId,
-            tenantAppId: input.tenantAppId,
-            planId: plan.id,
-            status,
-            priceSnapshot: plan.price,
-            currency: plan.currency,
-            billingPeriod: plan.billingPeriod,
-            currentPeriodStart: now,
-            currentPeriodEnd: periodEnd,
-            trialEndsAt,
-          },
-        });
-        await tx.billingOrder.update({
-          where: { id: order.id },
-          data: { subscriptionId: subscription.id },
-        });
+    const subscription = await this.prisma.$transaction(async (tx) => {
+      const subscription = await tx.subscription.create({
+        data: {
+          tenantId: input.tenantId,
+          tenantAppId: input.tenantAppId,
+          planId: plan.id,
+          status,
+          priceSnapshot: plan.price,
+          currency: plan.currency,
+          billingPeriod: plan.billingPeriod,
+          currentPeriodStart: now,
+          currentPeriodEnd: periodEnd,
+          trialEndsAt,
+        },
+      });
+      await tx.billingOrder.update({
+        where: { id: input.billingOrderId },
+        data: { subscriptionId: subscription.id },
+      });
 
-        for (const pf of plan.features) {
-          await tx.entitlement.create({
-            data: {
+      for (const pf of plan.features) {
+        await tx.entitlement.create({
+          data: {
+            tenantId: input.tenantId,
+            subscriptionId: subscription.id,
+            code: pf.feature.code,
+            value: {
+              boolValue: pf.boolValue,
+              limitValue: pf.limitValue,
+            } as Prisma.InputJsonValue,
+            endsAt: periodEnd,
+          },
+        });
+      }
+
+      for (const pf of plan.features) {
+        if (pf.feature.valueType === 'limit' && pf.limitValue != null) {
+          const account = await tx.usageAccount.upsert({
+            where: {
+              tenantId_metricCode: {
+                tenantId: input.tenantId,
+                metricCode: pf.feature.code,
+              },
+            },
+            create: {
               tenantId: input.tenantId,
-              subscriptionId: subscription.id,
-              code: pf.feature.code,
-              value: {
-                boolValue: pf.boolValue,
-                limitValue: pf.limitValue,
-              } as Prisma.InputJsonValue,
-              endsAt: periodEnd,
+              metricCode: pf.feature.code,
+              balanceCache: BigInt(pf.limitValue),
+            },
+            update: {
+              balanceCache: { increment: BigInt(pf.limitValue) },
+            },
+          });
+          await tx.usageLedger.create({
+            data: {
+              usageAccountId: account.id,
+              direction: 'credit',
+              amount: BigInt(pf.limitValue),
+              reason: `plan:${plan.planCode}`,
+              eventId: `sub_${subscription.id}_${pf.feature.code}`,
             },
           });
         }
+      }
 
-        // Seed usage credits from limit features
-        for (const pf of plan.features) {
-          if (pf.feature.valueType === 'limit' && pf.limitValue != null) {
-            const account = await tx.usageAccount.upsert({
-              where: {
-                tenantId_metricCode: {
-                  tenantId: input.tenantId,
-                  metricCode: pf.feature.code,
-                },
-              },
-              create: {
-                tenantId: input.tenantId,
-                metricCode: pf.feature.code,
-                balanceCache: BigInt(pf.limitValue),
-              },
-              update: {
-                balanceCache: { increment: BigInt(pf.limitValue) },
-              },
-            });
-            await tx.usageLedger.create({
-              data: {
-                usageAccountId: account.id,
-                direction: 'credit',
-                amount: BigInt(pf.limitValue),
-                reason: `plan:${plan.planCode}`,
-                eventId: `sub_${subscription.id}_${pf.feature.code}`,
-              },
-            });
-          }
-        }
-
-        return { subscription, order, payment };
-      },
-    );
+      return subscription;
+    });
 
     await this.outbox.enqueue({
       tenantId: input.tenantId,
@@ -251,7 +342,7 @@ export class BillingService {
       },
     });
 
-    return { subscription, order, payment };
+    return subscription;
   }
 
   async changeSubscription(
