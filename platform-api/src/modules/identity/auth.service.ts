@@ -318,7 +318,41 @@ export class AuthService {
       where: { id: session.id },
       data: { revokedAt: new Date() },
     });
-    return this.issueTokens(session.accountId);
+
+    // Preserve tenant context: refresh used to issue tokens without tenantId,
+    // which broke /entitlements/me with "tenant context required".
+    const defaultSlug = this.config.get<string>('DEFAULT_TENANT_SLUG', 'demo-a');
+    const membershipInclude = {
+      roles: { include: { role: true } },
+      tenant: true,
+    } as const;
+    const preferred = await this.prisma.membership.findFirst({
+      where: {
+        accountId: session.accountId,
+        status: 'active',
+        tenant: { slug: defaultSlug },
+      },
+      include: membershipInclude,
+    });
+    const membership =
+      preferred ||
+      (await this.prisma.membership.findFirst({
+        where: { accountId: session.accountId, status: 'active' },
+        include: membershipInclude,
+        orderBy: { createdAt: 'asc' },
+      }));
+
+    return this.issueTokens(
+      session.accountId,
+      membership
+        ? {
+            tenantId: membership.tenantId,
+            membershipId: membership.id,
+            roleCodes: membership.roles.map((r) => r.role.code),
+            tenantSlug: membership.tenant.slug,
+          }
+        : undefined,
+    );
   }
 
   async logout(refreshToken: string) {
